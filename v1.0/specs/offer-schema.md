@@ -17,7 +17,7 @@ the corresponding JSON Schema `description` annotations are authoritative.
 | Public Offer | Canonical public response facts | `offer-schema-v1.0.json` | User-visible Offer, public goals, `goals[].pricing`, registered optional supply-profile facts, and AON-owned response presentation data |
 | Partner Offer | Partner | `offer-partner-schema-v1.0.json` | Stable `source_offer_id`, Partner-authored public content, and Partner-only `targeting` and `conversion_rule`; no AON inventory identity, dispatch identity, or match reason |
 | Query Generic Offer projection | Hosted Query and MCP consumer | `offer-query-generic-projection-v1.0.json` | Generic Offer response shape with optional registered profile details and profile-valid commercial facts |
-| Query Flight Offer projection | Opted-in Query consumer | `offer-query-flight-projection-v1.0.json` | Required Flight details, explicit price_basis, original tax/quote facts and paired hard-condition matching |
+| Query Flight Offer projection | Opted-in Query consumer | `offer-query-flight-projection-v1.0.json` | Required Flight details, explicit price_basis, source tax/quote facts and paired hard-condition matching |
 | Internal Offer policy | Operator | `offer-internal-policy-v1.0.json` | `status`, `audit_status`, `priority`, provider identity, eligibility, freshness, affiliate and commission policy |
 
 `targeting` and `conversion_rule` are rejected by the closed public Offer.
@@ -71,7 +71,7 @@ string `amount` and a three-uppercase-ASCII-letter `currency`. It must not
 contain `unit`, `tax_status`, `quote`, `fulfillment_note`, or another member.
 
 When present, it requires `commercial.price`, uses a currency different from
-the original price, and preserves zero-value consistency: zero source prices
+the current price, and preserves zero-value consistency: zero source prices
 have zero display prices, while positive source prices have positive display
 prices. Only complete absence permits fallback to `price`; a present but
 invalid value is a contract error.
@@ -89,7 +89,7 @@ carrier rules.
 
 | Group | Meaning |
 | --- | --- |
-| `offer_info` | Display, category, commercial and descriptive content; `commercial.price` is the original price, optional `commercial.display_price` is response-scoped presentation data, optional `min_age` is the AON-derived minimum audience age, and optional `details` carries a registered supply profile |
+| `offer_info` | Display, category, commercial and descriptive content; `commercial.price` is the current price, `commercial.original_price` is the optional pre-discount price, optional `commercial.display_price` is response-scoped presentation data, optional `min_age` is the AON-derived minimum audience age, and optional `details` carries a registered supply profile |
 | `entity` | The merchant, brand, provider or publisher responsible for the offer |
 | `listing_source` | Explicit observed platform/site metadata, never inferred from an action URL |
 | `action` | The destination and operation offered to the user |
@@ -137,16 +137,23 @@ published with the v1.0 semantic vectors and validators.
 
 ## Goal commission basis
 
-`offer_info.commercial.price` is the original user-visible Offer price.
+`offer_info.commercial.price` is the current selling price.
+Its optional sibling `offer_info.commercial.original_price` is the price before
+discounts. Both use the same price object. Omit the original price when unknown.
 An optional `offer_info.commercial.display_price` changes only which amount and
 currency a consumer presents for the current response; it never replaces the
 source price for checkout, Goal commission, attribution, or settlement.
-`goals[].pricing` is the gross commission basis the Partner declares payable to
-AON for an approved, attributed Goal event. CPA is a fixed positive amount and
-currency. CPS is a positive percentage, no greater than 100, applied to the
-gross conversion amount and currency reported by the Partner. Neither branch is
-the developer's net payout or a final settlement record; fees, developer share,
-refunds, holds, disputes, and adjustments remain settlement lifecycle data.
+`goals[].pricing` in a Public Offer is the share of the Developer whose
+application made the request, for an approved, attributed Goal event. AON
+derives it from the commission the Partner declares and the AON platform fee
+that applies to that application; the Partner-declared gross basis and the fee
+are not disclosed, and `goals[].description` is omitted. CPA is a fixed
+positive amount and currency. CPS is a positive percentage, no greater than
+100 and with at most four fractional digits, applied to the gross conversion
+amount and currency reported by the Partner. Neither branch is a final
+settlement record; refunds, holds, disputes, and adjustments remain settlement
+lifecycle data. See "Carrier-scoped Goal pricing" in
+`offer-field-semantics-v1.0.md`.
 
 The current contract deliberately does not define `decision_factors`. It uses
 `engagement.refinements` for narrowing the current intent and

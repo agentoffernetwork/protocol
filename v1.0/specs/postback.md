@@ -113,11 +113,14 @@ non-runtime placeholder.
 | `aon_tracking_id` | exactly one anchor REQUIRED | same anchor kind and value as the conversion | Opaque AON tracking id; non-empty; no surrounding whitespace. |
 | `offer_instance_id` | exactly one anchor REQUIRED | same anchor kind and value as the conversion | UUID. |
 | `event_name` | REQUIRED | REQUIRED; the Goal of the conversion being reversed | Shared v1.0 Goal grammar `^[a-z][a-z0-9_]{0,63}$`; exact, case-sensitive Goal match (section 3.1). |
+| `event_time` | OPTIONAL original conversion time | not used | RFC 3339 timestamp with an explicit offset; use the original order time for late approvals. Invalid or conflicting timestamps are rejected. AON validates it against the frozen click window. |
 | `event_id` | OPTIONAL business identity | see section 3.5 | 1–256 UTF-8 bytes after trim; at least one non-whitespace character; case-sensitive. |
 | `order_id` | OPTIONAL business identity | see section 3.5 | Same as `event_id`; separate namespace. |
 | `partner_txn_id` | OPTIONAL business identity | see section 3.5 | Same as `event_id`; separate namespace. |
-| `amount` | paired with `currency`; required for CPS | MUST NOT be sent (reversal and confirm) | Decimal string `^(?:0\|[1-9][0-9]{0,11})(?:\.[0-9]{1,6})?$`. |
-| `currency` | paired with `amount`; required for CPS | MUST NOT be sent | ISO 4217 code `^[A-Z]{3}$`. |
+| `amount` | sales revenue, paired with `currency`; required for CPS unless the actual commission pair is supplied | MUST NOT be sent (reversal and confirm) | Decimal string `^(?:0\|[1-9][0-9]{0,11})(?:\.[0-9]{1,6})?$`. |
+| `currency` | paired with `amount` | MUST NOT be sent | ISO 4217 code `^[A-Z]{3}$`. |
+| `commission_amount` | OPTIONAL actual publisher commission; paired with `commission_currency`; CPS only | MUST NOT be sent (reversal and confirm) | Non-negative decimal, at most 12 integer and 6 fractional digits. Never multiply this amount by the Goal rate. |
+| `commission_currency` | paired with `commission_amount` | MUST NOT be sent | ISO 4217 code; must be enabled by the deployment's ledger capability. No currency inference from revenue or market. |
 | `action` | OPTIONAL (`conversion`) | REQUIRED, `reversal` or `confirm` | Case-insensitive; see section 2.2. |
 | `reason` | not used | REQUIRED for `reversal`; ignored for `confirm` | One of `refunded`, `chargeback`, `merchant_cancelled`, `invalid_order`, `fraud`, `duplicate`; case-insensitive (section 3.5). |
 
@@ -128,6 +131,21 @@ The Reversal and `action=confirm` columns share one locating rule (section 3.5).
 Because a reversal is always a whole-conversion reversal, a reversal request
 MUST NOT carry `amount` or `currency`; AON never uses them to select or size a
 reversal. A confirm request is subject to the same rule. Partial amounts are not defined in this contract.
+
+An actual commission pair is used only for a CPS Goal. It is accepted under
+either frozen `dedup_strategy`: with `all` an explicit business identity is
+REQUIRED as for any other conversion, and with `first` only the first
+qualifying conversion keeps its commission while later ones are ignored. The
+frozen CPS Goal, Partner, attribution and currency capability checks still
+apply. The pair is
+frozen in the durable request and immutable conversion facts. It replaces the
+revenue-times-rate calculation; an independently supplied revenue pair remains
+sales metadata. Missing half of the pair is HTTP 400 `invalid_commission_pair`;
+amounts on confirm/reversal are HTTP 400 `commission_not_allowed_for_action`.
+A changed commission amount/currency for an existing identity is a conflict
+before any new alias is bound. Corrections require reconciliation, never a
+second conversion. For item callbacks, use one stable item identity and do not
+also send an order alias shared by other items.
 
 ### 2.4 Retired JSON body lane
 
@@ -458,16 +476,21 @@ invalid. AON MUST preserve the configured path, repeated/trailing slashes,
 percent-encoded bytes, raw query order, and query spelling when it constructs
 the origin-form request-target.
 
-AON freezes a wire version and exact raw body when it enqueues an event:
+AON freezes a wire version and the exact bytes of the event object when it
+enqueues an event:
 
 - a `conversion` event for a conversion accepted through the Provider `GET`
   binding is stored as wire `1.0`, and every attempt carries the current
   version header.
 
+What is frozen is each event object, not a request body. The delivery envelope
+of section 5.3 is a wrapper AON assembles each time it sends a request; it is
+not part of the frozen content.
+
 The worker MUST use the stored wire version. Goal grammar validates the payload;
 it MUST NOT select a wire version. Neither the enqueue path nor worker may parse
-the event name or frozen body to guess, upgrade, downgrade, or repair the
-version.
+the event name or frozen event object to guess, upgrade, downgrade, or repair
+the version.
 
 ### 5.2 Request headers
 
@@ -485,14 +508,81 @@ A receiver MUST reject a missing, empty, or duplicate value for any of these
 four headers before HMAC verification or JSON parsing. It MUST NOT choose a
 first/last value from duplicated security headers.
 
-If AON lacks a callback URL, key id, secret, frozen body, or other required
-wire fact, it MUST record an observable pre-HTTP delivery error and MUST NOT
+A test delivery is a delivery that the Developer triggers on demand from the
+Developer Portal to check a receiver. A single test delivery carries one event
+of any current event type: `conversion`, `earning_confirmed`,
+`earning_available`, `earning_paid_out`, or `earning_rejected`. A flow
+simulation is a series of two or three test deliveries that the Developer
+starts from the Developer Portal: the first request carries a `conversion`
+event followed by an `earning_confirmed` event, and each later request carries
+one earning event. Within one flow simulation, every earning event carries the
+`event_id` of that `conversion` event as its `conversion_event_id`, all earning
+events share one `earning_id`, and `sequence` increases from request to request
+(see Earning status events). Each request of a flow simulation is a separate
+test delivery with its own `delivery_id`, timestamp, and signature; this
+section does not define the interval between them. In addition to the four
+headers above, a test delivery MUST carry `X-AON-Test: true`. AON MUST NOT send
+`X-AON-Test` on any other callback delivery. This is a header on the callback
+AON sends to the receiver; it has the same meaning as the `X-AON-Test: true`
+header AON sends on test requests to a Provider (Offer Provider API v1.0): the
+request is test traffic. `X-AON-Test` is not part of the signing string
+(section 6.1), so it does not change signature verification. A receiver SHOULD
+verify the signature exactly as for any delivery first, and only then use
+`X-AON-Test: true` to skip its business side effects. A test delivery is sent
+once and is never retried (section 8.1 does not apply), and it MUST NOT create a
+conversion, an earning, or a settlement. Its body is a delivery envelope
+(section 5.3) whose `events` array holds one event object, or, in the first
+request of a flow simulation, a `conversion` event object followed by an
+`earning_confirmed` event object. Each event object has the structure and field
+order of its event type and no test-only member. Identifiers that reference
+other records (`aon_click_id`, `offer_instance_id`, `offer_id`, `placement_id`,
+`earning_id`, `conversion_event_id`) are sample or test-generated values that
+refer to no real click, conversion, earning, or Offer.
+
+If AON lacks a callback URL, key id, secret, frozen event object, or other
+required wire fact, it MUST record an observable pre-HTTP delivery error and MUST NOT
 send an unsigned or partial request.
 
 ### 5.3 Agent payload and size bound
 
-The exact JSON body MUST conform to the Agent payload schema linked in
-section 1. Each event branch is closed on the producer side and has no payload
+The exact JSON body of every current delivery is a delivery envelope that
+carries one or more event objects:
+
+```text
+{"delivery_id":"dlv_7c1e4b0a9d3f4e2685a1c0b9d8e7f601","events":[E1,E2,…,En]}
+```
+
+| Member | Level | Description |
+| --- | --- | --- |
+| `delivery_id` | REQUIRED | Opaque string that identifies this one HTTP request: 1 to 64 characters from `[A-Za-z0-9_-]`. Serialized before `events`. |
+| `events` | REQUIRED | Array of 1 to 100 event objects (1 ≤ n ≤ 100). Each element is a `conversion` event or one of the four earning events. |
+
+`delivery_id` identifies a request, not an event. AON generates a new value for
+every HTTP request, including every retry attempt, so the same event arrives
+with a different `delivery_id` each time it is sent. It is for troubleshooting
+only: a receiver SHOULD record it in its logs so that one request can be matched
+against AON's delivery records. A receiver MUST treat it as an opaque string
+and MUST NOT use it for deduplication or for any idempotency decision
+(section 7). The `dlv_` form shown in examples is not a format guarantee.
+
+AON emits no other top-level envelope member. A receiver MUST ignore any
+top-level envelope member it does not recognize and MUST NOT reject the request
+for it.
+
+Every element of `events` is one event object. Its fields, field order, and
+value rules are exactly those the same event had when a v1.0 request body was a
+single event object, and its bytes are the bytes AON froze for that event
+(section 5.1); AON places them in the envelope without re-serializing them. All
+events in one request belong to the same Developer Application and were
+enqueued for the same callback URL. A request with a single element is normal.
+
+A receiver MUST process each element according to that element's own
+`event_type`. It MUST NOT assume that the elements of a request share one
+`event_type`, and it MUST NOT assume any order among them.
+
+The envelope MUST conform to the root of the Agent payload schema linked in
+section 1, and each event object to that schema's `$defs.event`. The envelope
+and each event branch are closed on the producer side and have no payload
 version field: AON emits only members this specification defines for that
 `event_type` at the revision it implements; the schema's
 `additionalProperties: false` states that producer contract. Receivers follow
@@ -515,8 +605,8 @@ The conversion branch fields are listed below; earning branches are defined in
 | `sub_id`, `sub_id_2` … `sub_id_5` | OPTIONAL | Developer attribution slots inherited from the click. |
 | `timestamp` | REQUIRED | Conversion event time. |
 
-The frozen body serializes fields in this order, omitting each optional field
-when absent: `event_id`, `event_type`, `aon_click_id`, `offer_instance_id`,
+The frozen event object serializes fields in this order, omitting each optional
+field when absent: `event_id`, `event_type`, `aon_click_id`, `offer_instance_id`,
 `offer_id`, `application_id`, `placement_id`, `event_name`, `amount`, `currency`, `sub_id`,
 `sub_id_2` … `sub_id_5`, `timestamp`.
 
@@ -535,7 +625,9 @@ non-billable conversion without a settlement sends that same zero string. The va
 an expectation at delivery time. Risk freezes emit no event; later reversals are
 reported through the independently subscribed `earning_rejected` event.
 
-The maximum current raw body size is 2,097,152 bytes (2 MiB). A sender MUST
+The maximum current raw body size is 2,097,152 bytes (2 MiB). The bound applies
+to the complete envelope, whatever the number of events; events that together
+would exceed it are sent in separate requests. A sender MUST
 reject an oversized body before HTTP delivery. A receiver MUST enforce a
 transport limit no greater than 2 MiB and MUST reject an oversized complete
 body before HMAC calculation or JSON parsing.
@@ -556,9 +648,13 @@ any event type within protocol line 1.0 without changing
 takes a fixed position in the frozen field order. Within 1.0, AON does not
 remove or rename a REQUIRED member, change the type or meaning of an existing
 member, or add a REQUIRED member, except by an in-place revision that an RFC
-records and section 12 flags as BREAKING. A receiver that validates with the
+records and section 12 flags as BREAKING. The same rules apply to the
+envelope: AON MAY add OPTIONAL top-level envelope members within 1.0, recorded
+the same way. A receiver that validates with the
 published schema MUST NOT use it unmodified to reject events; it MUST first
-reduce the body to recognized members as follows:
+remove every top-level envelope member other than `delivery_id` and `events`,
+and then reduce each element of `events` to recognized members as follows (the
+event branches are the `oneOf` members of the schema's `$defs.event`):
 
 1. read `event_type` and select the schema branch whose `event_type` `const`
    equals it — if none matches, the event type is unknown and is handled by the
@@ -567,8 +663,9 @@ reduce the body to recognized members as follows:
    `properties`; and
 3. validate the reduced object against that branch.
 
-The signature and idempotency always use the original raw bytes. New
-`event_type` values are outside this rule; they are delivered only after the
+The signature always uses the original raw bytes of the whole body;
+idempotency uses the `(application_id, event_id)` of each element (section 7).
+New `event_type` values are outside this rule; they are delivered only after the
 receiver subscribes to them.
 
 ## 6. Signature and receiver verification
@@ -586,7 +683,10 @@ is present. It excludes scheme, authority, userinfo, and fragment. Neither side
 may percent-decode, normalize slashes, reorder query parameters, alter percent
 encoding case, or otherwise reconstruct this value.
 
-`{exact-raw-body}` is the frozen byte sequence transmitted on the wire.
+`{exact-raw-body}` is the complete byte sequence of the request body
+transmitted on the wire: the whole delivery envelope of section 5.3, including
+`delivery_id` and every element of `events`. One signature covers the whole
+request; there is no per-event signature.
 Receivers MUST verify the signature over those bytes before parsing or
 re-serializing JSON. `{timestamp}` is the exact `X-AON-Timestamp` value. The
 signature is `HMAC-SHA256(secret, signing_string)` encoded as lowercase hex and
@@ -595,6 +695,9 @@ MUST be compared in constant time.
 The version header is required but is not an additional component of this
 signing string. Its uniqueness and exact `1.0` value are checked before HMAC.
 Changing the request-target, raw body, or timestamp invalidates the signature.
+Because every attempt carries a new `delivery_id` and a new timestamp, the raw
+body and the signature differ between attempts even when the events are the
+same.
 
 ### 6.2 Timestamp and keyring
 
@@ -620,11 +723,13 @@ A production receiver MUST apply this order:
 3. select exactly one current or grace secret from `X-AON-Key`;
 4. verify lowercase-hex HMAC in constant time over the exact request-target,
    raw body, and timestamp;
-5. only after HMAC succeeds, parse JSON and validate the recognized members
-   of the Agent payload for its `event_type`, ignoring unrecognized top-level
-   members (section 5.3); and
-6. apply the durable idempotency transaction in section 7 before any business
-   side effect.
+5. only after HMAC succeeds, parse JSON as a delivery envelope, require a
+   `delivery_id` string and an `events` array of 1 to 100 elements, and
+   validate the recognized members of each element for its `event_type`,
+   ignoring unrecognized top-level members of the envelope and of each element
+   (section 5.3); and
+6. for each element, apply the durable idempotency transaction in section 7
+   before that event's business side effect.
 
 An explicitly local/test-only insecure mode MAY skip timestamp, key, and HMAC
 checks, but it MUST still enforce version, size, schema, and idempotency rules.
@@ -632,31 +737,41 @@ Such a mode MUST fail closed if enabled in production.
 
 ## 7. Agent receiver idempotency
 
-A receiver MUST retain a durable record keyed by `(application_id, event_id)` with a
-SHA-256 digest of the exact raw body for at least 24 hours after first
-successful receipt.
+A receiver MUST retain a durable record keyed by `(application_id, event_id)`
+for at least 24 hours after first successful receipt of that event. This key is
+the only deduplication key. A receiver MUST NOT deduplicate by `delivery_id` or
+by the raw body: both change on every attempt (section 8.1), while the key and
+the event object do not.
 
-The first insert of key and digest, the decision to apply the business side
-effect, and the receiver's durable state transition MUST be atomic:
+For each element of `events`, the first insert of the key, the decision to
+apply the business side effect, and the receiver's durable state transition
+MUST be atomic:
 
-- a first valid key/body applies the business effect once and records the
-  digest;
-- the same key and same digest is a replay and MUST return 2xx without another
-  business effect; and
-- the same key with a different digest MUST return 409 and MUST NOT process the
-  new body.
+- a first valid key applies the business effect once and records the key; and
+- a key that is already recorded is a duplicate: the receiver MUST skip that
+  event without another business effect and continue with the remaining
+  elements.
 
-An SDK verifier may return the key, raw bytes, digest, protocol version, key id,
-and signed-at timestamp, but it does not provide durable storage or an
-exactly-once guarantee. That transaction remains the receiver's responsibility.
+A duplicate event is never a reason to reject the request that carries it: a
+request in which every event was either applied or skipped as a duplicate
+still returns 2xx. A receiver is not required to record a digest of the raw
+body or to compare bodies.
+
+An SDK verifier may return the `delivery_id`, the events with their keys, the
+raw bytes, protocol version, key id, and signed-at timestamp, but it does not
+provide durable storage or an exactly-once guarantee. That transaction remains
+the receiver's responsibility.
 
 ## 8. Delivery, retries, and version isolation
 
 ### 8.1 Current delivery policy
 
-Any 2xx response completes an Agent delivery; AON ignores its body. Redirects
-MUST NOT be followed. A 3xx, other non-2xx response, or timeout follows the
-fixed five-attempt ladder:
+A request succeeds or fails as a whole. Any 2xx response means the receiver has
+received every event in the request and completes the delivery of each of them;
+AON ignores the response body, so there is no per-event result. Redirects
+MUST NOT be followed. After a 3xx, other non-2xx response, or timeout, every
+event in the request counts one failed attempt and is retried; each event
+follows the fixed five-attempt ladder:
 
 | Attempt | Delay after the prior attempt |
 | ---: | --- |
@@ -666,10 +781,17 @@ fixed five-attempt ladder:
 | 4 | 30 minutes |
 | 5 | 2 hours |
 
-AON waits at most 10 seconds for an attempt response. Across retries,
-`event_id` and the exact raw body remain unchanged. Each attempt uses a fresh
-canonical timestamp and matching signature. Delivery stops immediately after
-the first 2xx; no sixth attempt is allowed. A slow or failing callback MUST NOT
+AON waits at most 30 seconds for an attempt response, whatever the number of
+events in the request. Across retries, `event_id` and the exact bytes of each
+event object remain unchanged. The composition of a request is not guaranteed
+across retries: a retried event can arrive alone, together with other events of
+the failed request, or together with events it was not sent with before. (At
+the time of this revision AON resends each event of a failed request in a
+request of its own; this describes the implementation and is not a guarantee.)
+Each attempt is a new HTTP request with a newly generated `delivery_id`, a fresh
+canonical timestamp and matching signature. Delivery of an event stops
+immediately after the first 2xx to a request that carries it;
+no sixth attempt is allowed. A slow or failing callback MUST NOT
 prevent unrelated applications from making progress.
 
 ### 8.2 Version isolation
@@ -679,6 +801,10 @@ relabeled, rewritten, or stripped of its version header after an error. Missing,
 historical, malformed, or unsupported selectors do not enter this current
 contract and MUST NOT be used as fallback for unavailable v1.0 traffic.
 
+"Rewritten" refers to the stored wire version and the frozen event object.
+Assembling a new delivery envelope around unchanged event objects for each
+request (section 5.3) is not a rewrite.
+
 ## 9. Rollout boundary
 
 Publishing this specification does not prove that a deployment accepts v1.0.
@@ -687,7 +813,7 @@ schema, signing, retry, idempotency, and callback evidence is complete. The
 deployment owner must certify the Provider `GET` binding and parameter table,
 reversal location and stage rules, confirm acknowledgement, retired-lane `410` rejection, Agent
 selector/echo behavior, producer-closed Agent payloads (section 5.3), five-attempt retry ladder,
-frozen raw body, signature vectors, and replay rules before claiming v1.0
+frozen event objects, signature vectors, and replay rules before claiming v1.0
 support. Until certification, the surface is `unvalidated`.
 
 A deployment MUST NOT publish the reversal or confirm binding (sections 3.5 and
@@ -696,7 +822,7 @@ rejects `action=confirm` with 400 `invalid_action`); a deployment that ignores u
 query parameters would otherwise process a reversal request as a conversion.
 
 When v1.0 delivery is disabled or certification fails, every queued v1.0 event
-MUST remain preserved with its stored wire version and frozen raw body. It MUST
+MUST remain preserved with its stored wire version and frozen event object. It MUST
 NOT be reclassified, rewritten, deleted as a fallback action, or sent by a
 worker that has not been certified for this contract. Terminal outbox retention
 may scrub target URL, raw body, and last error, but it MUST preserve the
@@ -716,19 +842,31 @@ Normative contract vectors in the
 [`agentoffernetwork/schema`](https://github.com/agentoffernetwork/schema)
 repository are:
 
-- `v1.0/fixtures/postback-agent-webhook.json` — current/grace signatures,
-  300/301-second boundaries, retry attempts, and receiver idempotency; and
+- `v1.0/fixtures/postback-agent-webhook.json` — under `envelopes`, signed
+  request bodies: a single-event envelope, a multi-event envelope with current
+  and grace signatures, the retry of that multi-event request (same event
+  objects, new `delivery_id`, timestamp, and signature), a test delivery, and
+  the five-attempt ladder; plus 300/301-second boundaries and receiver
+  idempotency. Its `request.raw_body`, `fixed_signatures`, and top-level
+  `retry_vectors` are single-event vectors over the bytes of one event object;
+  they are retained to check event-object rendering byte for byte and are not
+  complete request bodies;
+- `v1.0/fixtures/postback-agent-earning-webhook.json` — earning event objects,
+  and under `envelopes` a multi-event envelope with the four earning event
+  types and an envelope that mixes conversion and earning events; and
 - `v1.0/fixtures/protocol-contract-vectors.json` — schema/source bindings and
-  positive/negative cases.
+  positive/negative cases for the envelope and for event objects.
 
 Canonical requests in the
 [`agentoffernetwork/examples`](https://github.com/agentoffernetwork/examples)
 repository are:
 
-- `v1.0/http/postback/agent/basic-conversion.http` — signed Agent first success;
+- `v1.0/http/postback/agent/basic-conversion.http` — signed Agent first
+  success, an envelope with one event;
 - `v1.0/http/postback/agent/invalid-duplicate-signature.http` — duplicate
   security-header rejection; and
-- `v1.0/http/postback/agent/retry-scenario.http` — frozen-body retry sequence.
+- `v1.0/http/postback/agent/retry-scenario.http` — retry sequence: unchanged
+  event object, new `delivery_id`, timestamp, and signature on every attempt.
 
 The Provider examples `v1.0/http/postback/partner/basic-conversion.http` and
 `v1.0/http/postback/partner/invalid-unknown-field.http` describe the retired
@@ -781,14 +919,52 @@ OpenAPI, and SDK certification remains deployment- or owner-specific.
 
 ## Earning status events
 
-The current Agent payload schema uses five closed `oneOf` branches (producer
+The current Agent payload schema defines an event object (`$defs.event`) as five closed `oneOf` branches (producer
 contract; see section 5.3), selected by `event_type`: `conversion`, `earning_confirmed`, `earning_available`,
 `earning_paid_out`, and `earning_rejected`. All five branches represent `amount`
 as a signed USD decimal string with exactly six fractional digits. This in-place
 v1.0 extension changes the signed bytes wherever the former numeric amount was
 used; receivers must validate the amount string before applying an event. All
-events use the same endpoint, headers, raw-body HMAC, 2 MiB limit, durable
-idempotency rule and five-attempt retry ladder.
+events use the same endpoint, headers, delivery envelope, raw-body HMAC over the
+whole envelope, 2 MiB limit, `(application_id, event_id)` idempotency rule and
+five-attempt retry ladder.
+
+Earning events arrive as elements of the delivery envelope of section 5.3. One
+request can carry several earning events, and a receiver handles each element
+by its own `event_type`. For example (formatted for reading and with only the
+required fields; the wire body is compact JSON):
+
+```json
+{
+  "delivery_id": "dlv_3a9d2c6f8b1e4d0792c4e6a8b0d2f401",
+  "events": [
+    {
+      "event_id": "earning:019ca111-1111-4111-8111-000000000001",
+      "event_type": "earning_confirmed",
+      "earning_id": "019ca222-2222-4222-8222-222222222222",
+      "sequence": 1,
+      "conversion_event_id": "evt_01J0AONCONVERSION000001",
+      "offer_id": "ao_01HX2B3C4D5E6F7G8H9J0KABCD",
+      "application_id": "app_demoApplication1",
+      "amount": "5.000000",
+      "currency": "USD",
+      "timestamp": "2026-04-17T03:10:00Z"
+    },
+    {
+      "event_id": "earning:019ca111-1111-4111-8111-000000000002",
+      "event_type": "earning_available",
+      "earning_id": "019ca222-2222-4222-8222-222222222222",
+      "sequence": 2,
+      "conversion_event_id": "evt_01J0AONCONVERSION000001",
+      "offer_id": "ao_01HX2B3C4D5E6F7G8H9J0KABCD",
+      "application_id": "app_demoApplication1",
+      "amount": "5.000000",
+      "currency": "USD",
+      "timestamp": "2026-04-18T03:10:00Z"
+    }
+  ]
+}
+```
 
 | Event | Meaning |
 | --- | --- |
@@ -797,7 +973,7 @@ idempotency rule and five-attempt retry ladder.
 | `earning_paid_out` | AON has paid out this earning in full; this does not certify receipt in the developer's bank account. This state is terminal: AON does not register further earning status events for it. |
 | `earning_rejected` | The earning was rejected by the merchant, reversed, or marked refunded in a review. |
 
-Earning bodies have this exact field order. Optional fields are omitted, never null:
+Earning event objects have this exact field order. Optional fields are omitted, never null:
 
 ```text
 event_id, event_type, earning_id, sequence, conversion_event_id,
@@ -826,11 +1002,11 @@ Earning amounts retain their existing cent precision and are rendered with six f
 
 The `reason` closed set is `merchant_cancelled`, `duplicate`, `invalid_order`,
 `fraud`, `returned`, `reversed`, or `refund`; operator free text is never sent.
-Conversion-only fields (`event_name`, `aon_click_id`) are forbidden in earning bodies.
+Conversion-only fields (`event_name`, `aon_click_id`) are forbidden in earning event objects.
 
 Use `(application_id, event_id)` for deduplication. Track the largest `sequence`
 per `earning_id` for the latest state; delivery can be duplicated or arrive out
-of order, and timestamps need not increase. Do not add the amounts of these
+of order, also among the elements of one request, and timestamps need not increase. Do not add the amounts of these
 snapshots together. Amounts can differ between events because of review
 adjustments or USD rounding (even by one cent); use the amount of the earning
 event with the largest sequence. If an adjustment and rejection occur between
@@ -861,6 +1037,11 @@ unsubscribed intermediate states are not guaranteed to arrive.
 
 | Version | Date | Changes |
 | --- | --- | --- |
+| 1.0 | 2026-11-21 | In place, additive (RFC-0027, amends RFC-0023): the actual commission pair of section 2.3 is accepted for a CPS Goal under either frozen `dedup_strategy`. With `first`, the first qualifying conversion keeps its commission and later ones are ignored; with `all`, an explicit business identity is still required. Parameters, response envelope, reason codes, JSON Schema, types, fixtures and examples are unchanged. |
+| 1.0 | 2026-11-17 | In place, additive (RFC-0026, amends RFC-0022 and RFC-0024): the test delivery of section 5.2 can carry one event of any of the five current event types, not only `conversion`, and the Developer Portal can send a flow simulation of two or three test deliveries: the first request carries a `conversion` event followed by an `earning_confirmed` event, each later request one earning event, linked by `conversion_event_id`, one shared `earning_id`, and increasing `sequence`. Every test delivery still carries `X-AON-Test: true`, is sent once, is never retried, and creates no conversion, earning, or settlement. Headers, signing string, event objects, JSON Schema, and fixtures are unchanged. |
+| 1.0 | 2026-11-16 | In place (RFC-0025, amends RFC-0024): AON waits at most 30 seconds, instead of 10, for the response to each attempt (section 8.1), whatever the number of events in the request; the test delivery of section 5.2 follows the same limit. A receiver that already answers within 10 seconds is unaffected. Headers, payload, signing string, JSON Schema, fixtures and the five-attempt ladder are unchanged. |
+| 1.0 | 2026-11-16 | BREAKING, in place (RFC-0024): the Agent callback body is a delivery envelope `{"delivery_id":"…","events":[…]}` carrying 1 to 100 event objects of one Developer Application, in place of a single event object. Each event object keeps its fields, order, and bytes. `delivery_id` identifies one HTTP request, is new on every request including retries, is for troubleshooting only, and MUST NOT be used for deduplication; receivers MUST ignore unrecognized top-level envelope members and handle each element by its own `event_type` without assuming one type or any order. `AON-Protocol-Version` stays `1.0`; headers, signing string (over the whole raw body), HMAC, 2 MiB bound, 10-second timeout, and the five-attempt ladder are unchanged. A 2xx acknowledges every event in the request; otherwise each event is retried, with unchanged event objects and no guarantee on how later requests are composed. Receivers deduplicate only by `(application_id, event_id)`: the raw-body digest record and the 409 answer for a recorded key with a different body are withdrawn, and a duplicate event is skipped while the request still returns 2xx. What AON freezes at enqueue is each event object; the envelope is assembled at send time. A test delivery is an envelope with one `conversion` event. The JSON Schema root is the envelope and the event branches move to `$defs.event`; single-event vectors are retained and envelope vectors added. Receivers that parse the body as one event object must change before they receive this revision. |
+| 1.0 | 2026-11-16 | In place, additive (RFC-0022): section 5.2 defines the test delivery a Developer triggers from the Developer Portal. It carries one extra request header, `X-AON-Test: true`, which is outside the signing string; no other callback delivery carries it. A test delivery is sent once, is never retried, and creates no conversion, earning, or settlement. Payload structure, JSON Schema, and fixtures are unchanged. |
 | 1.0 | 2026-10-26 | In place (RFC-0021, amends RFC-0016 and RFC-0014): added `action=confirm` (section 3.6) with results `acknowledged`/`already_acknowledged` and reasons `ACKNOWLEDGED`, `ALREADY_ACKNOWLEDGED`, `ACK_*`; reversal now follows conversion stage (section 3.5): an acknowledged or invoiced conversion yields `disputed`/`already_disputed` (`REVERSAL_DISPUTED`, `REVERSAL_DISPUTE_EXISTS`) instead of a rejection, with new rejections `REVERSAL_ITEM_HELD`, `REVERSAL_INVOICE_PAID`, `REVERSAL_ALREADY_ADJUDICATED`, `REVERSAL_DISPUTE_UNAVAILABLE`; `REVERSAL_WINDOW_CLOSED` narrowed to settled/paid-out settlements; `earning_confirmed` redefined as conversion confirmed (single acknowledgement or monthly statement). Event names and fields are unchanged. |
 | 1.0 | 2026-10-15 | In place (RFC-0020): conversion and earning bodies carry optional `offer_instance_id` immediately before `offer_id`; receivers MUST ignore unrecognized top-level members and AON MAY add optional members within 1.0; BREAKING for closed receivers that predate this revision (for example AON SDK ≤ 1.0.3); bodies without the value are byte-identical. |
 | 1.0 | 2026-10-13 | BREAKING, in place (RFC-0017): earning bodies carry optional `sub_id` … `sub_id_5` between `reason?` and `timestamp`, copied from the originating conversion by the conversion-event rule; closed receivers must accept them; earning bodies without `sub_id` are byte-identical. |

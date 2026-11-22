@@ -19,7 +19,8 @@ response. It is not an Agent response schema and not a replacement for
 The Partner artifact also rejects
 `offer_info.commercial.display_price`. That field is owned by the AON Query
 response projection and is not a Partner-authored price fact. Partner systems
-must supply the original `commercial.price` only; AON may derive one display
+may supply the current selling price in `commercial.price` and the price before
+discounts in `commercial.original_price`. AON may derive one display
 amount for a later Public/Generic Query response. This nested prohibition also
 applies to Partner Offers carried by an OfferProvider success response.
 

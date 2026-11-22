@@ -123,7 +123,7 @@ The optional Flight display fields have distinct scopes:
 | `emissions` | Whole-itinerary CO2e estimate with calculation time and methodology; signed comparison uses a comparable-route typical flight. It is not an observed actual emission. |
 | `fare_details` | Terms of the same traveler-composed seller quote as `commercial.price`, never a reference price or airline-wide policy. Components point to a real segment and quoted traveler type. Baggage, refund/change, seat fees and ticketing facts are omitted unless verified for that quote. |
 
-The original `commercial.price`, `tax_status` and `commercial.quote` still
+The current `commercial.price`, `tax_status` and `commercial.quote` still
 state the quoted amount and observation time. `fare_details` does not turn a
 reference search into a payable checkout price. Optional fees in fare terms
 are quoted amounts under the accompanying conditions and do not replace a
@@ -160,7 +160,7 @@ taxes and mandatory fees. `commercial.quote` records an observed-price time and,
 when supplied, a future validity limit; it is valid only with
 `commercial.price`, and its `valid_until` must be later than `observed_at`.
 Neither field itself promises external inventory or availability. Quote times
-describe only the original `price`; they do not establish freshness for a
+describe only the current `price`; they do not establish freshness for a
 response-derived display amount or its FX conversion.
 
 ### Offer information
@@ -174,7 +174,7 @@ response-derived display amount or its FX conversion.
 | `offer_info.min_age` | AON-derived minimum audience age in years, projected from Partner `targeting[].eligibility.min_age` under [Minimum audience age](#minimum-audience-age). It is a Partner declaration, not an AON-certified age rating, store content rating, or legal-compliance determination. Absence means no declared minimum, not "suitable for all ages". |
 | `offer_info.properties[]` | Structured user-facing facts. `display_pattern` may use only `${type}`, `${value}`, and `${unit}` from the same item. |
 | `offer_info.recommendation_reason` | Static Partner/provider-authored Offer copy. It is not per-request reasoning, is not a ranking input, and is unaffected by `thinking_mode`. |
-| `offer_info.commercial.*` | Original public price, optional response-scoped display price, and fulfillment presentation. All are distinct from Goal commission and final settlement. |
+| `offer_info.commercial.*` | Current selling price, optional pre-discount price, optional response-scoped display price, and fulfillment presentation. All are distinct from Goal commission and final settlement. |
 | `offer_info.start_at`, `expire_at` | Inclusive user-visible availability bounds. When both are present, `expire_at` must not precede `start_at`. |
 
 When supplied, `offer_info.short_description` remains serialized exactly as
@@ -287,13 +287,19 @@ verification or endorsement.
 
 ## Public price and Goal commission
 
+`offer_info.commercial.price` is the current selling price in the source currency.
+The optional sibling `offer_info.commercial.original_price` records the price
+before discounts when the source provides it. Both prices require a decimal
+string `amount` and a `currency` and may specify `unit` and `tax_status`.
+
 When `offer_info.commercial.display_price` is absent,
 `offer_info.commercial.price` is what the user is shown as the price of the
 offered good or service. When `display_price` is present, the response-scoped
-display rule below overrides only the original price's `amount` and `currency`.
-`goals[].pricing` is the gross commission basis that the Partner declares
-payable to AON for an approved, attributed conversion. The displayed price and
-Goal commission are independent.
+display rule below overrides only the current price's `amount` and `currency`.
+`goals[].pricing` is the commission basis for an approved, attributed
+conversion. Whose commission it states depends on the carrier; see
+"Carrier-scoped Goal pricing" below. The displayed price and Goal commission
+are independent.
 
 ### Response-scoped display price
 
@@ -309,11 +315,11 @@ integer digits and 6 fractional digits. Its `currency` contains exactly three
 uppercase ASCII letters. Schema acceptance establishes syntax, not ISO 4217
 registry membership.
 
-When the object is present, the original `commercial.price` is required and the
-two currencies differ. A zero original amount requires a zero display amount;
-a strictly positive original amount requires a strictly positive display
+When the object is present, the current `commercial.price` is required and the
+two currencies differ. A zero current amount requires a zero display amount;
+a strictly positive current amount requires a strictly positive display
 amount. A producer must omit the object when it lacks a reliable derived
-amount, lacks a target currency, selects the original currency, or obtains a
+amount, lacks a target currency, selects the current currency, or obtains a
 rounded zero for a positive source price.
 
 The consumer derives the value to present as follows:
@@ -347,16 +353,45 @@ positive:
 
 | Model | Basis |
 | --- | --- |
-| `cpa` | Fixed `amount` and `currency` payable by the Partner to AON for one approved occurrence of `goals[].event`. |
+| `cpa` | Fixed `amount` and `currency` for one approved occurrence of `goals[].event`. |
 | `cps` | Percentage `rate`, greater than zero and no greater than 100, applied to the gross conversion amount and currency reported by the Partner for one approved sale. |
 
 A CPS conversion cannot be settled from the public declaration alone: the
 conversion report must supply a valid gross amount and currency. Pricing is
-before AON service fees and developer revenue share. It is not a promise of the
-developer's net payout and not a final invoice amount. Conversion validation,
+not a final invoice amount. Conversion validation,
 holds, fraud review, refunds, disputes, chargebacks, currency reconciliation,
 and adjustments may reduce or reverse final settlement. Those lifecycle events
 are not encoded by rewriting the immutable Offer response.
+
+### Carrier-scoped Goal pricing
+
+The Goal object has one shape in every carrier. The party whose commission
+`goals[].pricing` states depends on the carrier:
+
+| Carrier | `goals[].pricing` states |
+| --- | --- |
+| Partner Offer, OfferProvider success | The gross commission the Partner declares payable to AON, before AON service fees and the Developer's share. |
+| Public Offer, typed Flight Query Offer, Generic Query Offer | The share of the Developer whose application made the request. |
+
+In the carriers AON returns to a Developer, AON derives the Developer's share
+from the Partner-declared basis and the AON platform fee that applies to the
+requesting application when the response is produced:
+
+- A CPS `rate` is the declared rate multiplied by the Developer's share,
+  truncated to four fractional digits. A positive declared rate never becomes
+  zero.
+- A CPA `amount` is what settlement would credit to the Developer for one
+  occurrence at that moment, in the declared `currency`.
+- `goals[].description` is omitted.
+
+These carriers disclose neither the Partner-declared gross basis nor the AON
+fee. A consumer must not reconstruct either from the Developer's share.
+
+The Developer's share describes the terms in force when the response was
+produced. It is not a promise of a final payout: the fee for a conversion is
+fixed when its settlement is created, and a Provider may report the actual
+commission of a CPS conversion, which then replaces the rate for that
+conversion.
 
 ### Public price unit values
 
@@ -485,10 +520,12 @@ currency-qualified thresholds in internal Partner policy.
 | `engagement.followup_topics[]` | Adjacent-topic suggestions ordered by descending `confidence`. |
 | `query_helper.request_patch` | Non-null, non-destructive partial update for a subsequent Query. |
 | `hooks[]` | Change cues comparing one main offers item with one explicit previous response baseline; alternative Offers are not Hook subjects. They are not watch registrations or delivery guarantees. |
+| `has_more` | Present only when the paired request carried `pagination`; true means a further page exists for the same Query, false ends it (including an empty first page). |
+| `next_cursor` | Opaque continuation token, required exactly when `has_more` is true; clients return it unchanged as `pagination.cursor` and never parse or construct it. |
 
 Without typed `intent.details`, the Query/MCP `offers[]` carrier is the Generic
 Offer projection. It may carry registered `offer_info.details` and profile-valid
-original price, tax and quote facts. When details are supplied, all requirements
+current price, tax and quote facts. When details are supplied, all requirements
 of the registered Offer profile apply. It may also carry response-owned
 `commercial.display_price` under the display-price rules. Details require no
 execution metadata and do not imply a live lookup; absence is not a negative
@@ -609,7 +646,7 @@ Flight requires travelers; existing supply age/seat extensions are optional,
 while typed traveler quotes require the request's sufficient age/seat facts.
 
 Every Flight still requires `offline_service`, the admitted Flight category,
-a `book` action and original `commercial.price` with explicit `tax_status`.
+a `book` action and current `commercial.price` with explicit `tax_status`.
 Unknown tax coverage uses `unknown`. Reference prices may omit the entire
 `commercial.quote` when no true observation time is known; all other Flight
 prices require `quote.observed_at`. This is when the producer truly observed
@@ -618,6 +655,13 @@ generation timestamp. A supplied quote must still have observed_at; optional
 valid_until must be later and source-supported. Never invent expiry or add an
 observation merely to pass validation. Search fetched_at is a distinct batch
 collection fact. Hotel Rate requirements are unchanged.
+
+`details.data.free_baggage_included` is an optional source-reported boolean
+for the same displayed fare, including a reference fare. Preserve explicit
+`true` and `false`; omit the field when unknown. Never substitute `false` for
+unknown, use null, or infer inclusion from another fare or carrier policy.
+This boolean establishes no baggage type, weight or piece allowance. Detailed
+allowances remain separate quote-specific facts under `fare_details`.
 
 `trip_type` retains one_way with one leg, round_trip with two, and multi_city
 with at least two; no new city-return inference applies. Each leg optionally
@@ -639,6 +683,11 @@ city label without inventing an airport code or a stop duration. A source
 dwell time MAY populate `duration_minutes` only when its unit is verified as
 minutes and its value is a positive integer. An absent or invalid duration is
 omitted while the valid location is retained.
+
+For typed Query and Provider matching, `nonstop_only: true` requires exactly
+one segment in every leg. The matcher does not consult `stops`; omitted, empty
+and nonempty stop facts do not affect that constraint. Their source meanings
+and structural validation remain unchanged.
 
 ### Flight source-reported airport, aircraft, and stop names
 

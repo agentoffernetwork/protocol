@@ -53,7 +53,7 @@ directories.
 
 Query response Offers may carry one optional, response-scoped
 `offer_info.commercial.display_price` for presentation in a target currency.
-The original `commercial.price` remains authoritative as the source and
+The current `commercial.price` remains authoritative as the source and
 fallback price; Partner and OfferProvider supply carriers reject the derived
 field. See the [Query API](specs/query-api.md),
 [Offer schema](specs/offer-schema.md), and

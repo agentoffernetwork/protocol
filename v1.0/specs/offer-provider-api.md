@@ -27,6 +27,17 @@ Provider channel. The viewer's `context.user_profile` (location and verified
 age) is never forwarded: AON applies it before calling a Provider, and a
 Provider request carrying it is invalid.
 
+`intent.content` may combine at most one text item with at most four image
+items, and must contain at least one item. An image item is
+`{ "type": "input_image", "image_url": "https://example.com/product.jpg" }`
+or uses the same `image_url` field for a
+`data:image/<subtype>;base64,<data>` URL. Each base64 data payload supports at
+most **524288 characters (512 × 1024)**, excluding the prefix. Image-only
+requests are valid. See [Query image input](query-api.md#request) for a
+complete example of both forms. Providers that validate requests must use the
+updated v1.0 Query schema so text and images are accepted together; the wire
+version remains `1.0`.
+
 The request uses `POST` and JSON. `AON-Protocol-Version: 1.0` is required for
 an explicit Provider profile. HMAC key id, timestamp, nonce, signature,
 and optional `X-AON-Test: true` remain transport headers. The signature covers
@@ -84,7 +95,8 @@ A success response is not wrapped in the hosted API envelope. Each Partner
 Offer requires stable `source_offer_id` in the identity namespace configured
 for that integration. It must not contain AON-owned `offer_id`,
 `offer_instance_id`, `match_reason`, `offer_info.min_age`, or
-`offer_info.commercial.display_price`. The display-price and `min_age` fields
+`offer_info.commercial.display_price`. Providers may supply the current selling price
+in `commercial.price` and the pre-discount price in `commercial.original_price`. The display-price and `min_age` fields
 are owned by the AON public projection, not the Provider supply carrier; their presence
 causes the complete Provider response to fail structural validation. AON resolves
 `owner Partner + identity namespace + source_offer_id` to canonical `offer_id`,
@@ -152,12 +164,17 @@ Provider request_id is mandatory and must equal the response request_id.
 
 The complete paired request is required for semantic validation, including
 empty results; the shared city evidence, traveler composition, calendar date,
-cabin, connection and nonstop rules apply. Provider never returns empty_reason,
+marketing airline, cabin, connection and nonstop rules apply. When present,
+`airLine` must match the `marketing_carrier.code` of every segment across all
+legs. `nonstop_only: true` requires exactly one segment per leg without
+consulting segment `stops`, which retain independent source-fact validation.
+Provider never returns empty_reason,
 alternative_offers, public offer_id/offer_instance_id or display_price. Supply
 source_offer_id identity remains unchanged. The same uppercase Flight error
 code/kind mapping and producer responsibility apply; errors are not success
 payloads. See [Flight price and itinerary facts](offer-field-semantics.md#flight-price-and-itinerary-facts)
-for conditional travelers/quote, durations and stop evidence. Protocol support
+for conditional travelers/quote, durations, stop evidence and same-fare free
+baggage inclusion. Protocol support
 is not certification that any deployed Provider implements real-time Flight.
 
 ## Implementation vectors

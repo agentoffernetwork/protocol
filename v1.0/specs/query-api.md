@@ -24,11 +24,29 @@ its own version namespace policy before it can be selected.
 ## Request
 
 The request carries the current user intent, not a complete conversation log.
-`intent.content` is the user's current text or image input. `intent.provenance`
+`intent.content` is the user's current text and/or image input. `intent.provenance`
 distinguishes an explicitly expressed intent from a bounded inference. The
 optional `context.session` carries only a previous request id and a short list of
 recent topics. Recent topics are mapped to offer categories and may boost ranking
 when a recalled offer overlaps those categories; they do not change recall.
+
+`intent.content` MUST contain at least one item, with at most one `input_text`
+item and at most four `input_image` items. Text is a single line of 1–200
+characters. Image-only requests are also valid. Each image uses the existing
+`image_url` field with either an HTTP(S) URL or a
+`data:image/<subtype>;base64,<data>` URL. The base64 data payload supports at
+most **524288 characters (512 × 1024) per image**, excluding the data URL
+prefix. No separate `image_data` field is defined.
+
+For example, the following `content` combines text with both image forms:
+
+```json
+[
+  { "type": "input_text", "text": "Find a bag like this" },
+  { "type": "input_image", "image_url": "https://example.com/bag.jpg" },
+  { "type": "input_image", "image_url": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" }
+]
+```
 
 `intent.origin` is an array of `{ kind, id }` references. Consumers deduplicate
 by `kind + id`, retain at most three entries, and do not evict older entries when
@@ -62,6 +80,9 @@ eligibility, freshness, sensitive-category, or action gates.
 omits `offers[].match_reason`; when true, `match_reason` may contain a concise,
 user-facing explanation and must not expose internal chain-of-thought or private
 ranking data.
+
+The optional `pagination` object requests a page size and continues a previous
+result with an opaque cursor; see [Pagination](#pagination).
 
 The request does not declare a target display currency and does not define
 `response_options.price_currency`. Intent parsing, session preferences, and
@@ -146,7 +167,7 @@ behavior.
 Without `intent.details`, `offers[]` may include existing registered
 `offer_info.details`, including on non-real-time requests. Supplied details MUST
 validate against their registered Offer profile, together with that profile's
-required original price, `tax_status`, and quote facts. Omission remains valid
+required current price, `tax_status`, and quote facts. Omission remains valid
 when no profile is returned. Details do not imply a live lookup and do not
 require a typed request or execution metadata. The response-owned
 `offer_info.commercial.display_price` remains available. The only v1.0 selector
@@ -234,12 +255,16 @@ requires a separate decision after capability rollout and caller migration.
 
 ### Response display price
 
+`offer_info.commercial.price` carries the current selling price. Its optional
+sibling `original_price` carries the pre-discount price in the same object format.
+The currency overlay below applies only to the current selling price.
+
 Each returned Offer may contain one optional, closed
 `offer_info.commercial.display_price` object with exactly string `amount` and
 `currency`. It is generated for the current Query response; Partner Offers and
-OfferProvider success Offers must not supply it. When present it requires an
-original `commercial.price`, uses a different currency, and follows the same
-canonical decimal grammar and zero-value class as that original price.
+OfferProvider success Offers must not supply it. When present it requires a
+current `commercial.price`, uses a different currency, and follows the same
+canonical decimal grammar and zero-value class as that current price.
 
 The normative consumer rule is:
 
@@ -291,22 +316,95 @@ response with `baseline_request_id`. The baseline must equal the current
 request's `context.session.previous_request_id`. Hooks report observed change
 cues only; they do not register a watch or promise future notification.
 
+## Pagination
+
+Paging is opt-in. A request without `pagination` behaves exactly as before and
+its response carries neither `has_more` nor `next_cursor`.
+
+| Request member | Rule |
+| --- | --- |
+| `pagination.limit` | Optional integer `1..50`: the requested page size. When omitted, the deployment chooses its default page size. |
+| `pagination.cursor` | Optional string of 1–2048 characters. Omit it for the first page; for every later page send the previous response's `next_cursor` unchanged. |
+
+The public `pagination` object has no other members. In particular there is no
+`offset`: cursor is the only way to page on v1.0. A hosted deployment that
+nevertheless receives `offset` (`pagination.offset` or a top-level `offset`)
+on a v1.0 request handles it as follows, before executing the Query:
+
+- Ordinary recommendation Query (every placement except an Offer Wall):
+  `offset` greater than 0, or any non-integer value, MUST be rejected with
+  `400 BAD_REQUEST`; `offset: 0` is treated as the first page.
+- Offer Wall placement: a deprecated `offset` MAY still be honoured for
+  existing integrations; such a response then also carries the deployment's
+  `extra.pagination` alongside `has_more` / `next_cursor`. New clients use
+  `cursor`.
+- `offset` together with `pagination.cursor` MUST be rejected with
+  `400 BAD_REQUEST`.
+
+Offset paging is otherwise a legacy 0.1–0.3 feature.
+
+When the request carries `pagination`, the response carries:
+
+| Response member | Rule |
+| --- | --- |
+| `has_more` | Boolean. `true` means a further page can be requested; `false` means this page ends the current Query, including an empty first page. |
+| `next_cursor` | Opaque string of 1–2048 characters. Required when `has_more` is `true`; omitted when `has_more` is `false`. |
+
+Both members are omitted when the request did not carry `pagination`.
+
+### Cursor rules
+
+- The cursor is opaque. Clients MUST NOT parse, construct, modify,
+  concatenate, or depend on its internal structure or length, and MUST send
+  `pagination.cursor` back exactly as received in `next_cursor`.
+- A cursor is valid only for the Query that produced it. Continue with the same
+  `placement_id`, `intent`, and `constraints`, and keep the caller-declared user
+  identifier and `context.session_id` unchanged; changing any of them returns
+  `400 INVALID_CURSOR`. Volatile viewer context such as device, language, or
+  country may change between pages.
+- Requesting the same cursor again (for example after a timeout) returns the
+  same page position. Two cursors issued for the same position are not
+  guaranteed to be byte-identical.
+- Implementations MAY keep server-side state behind a cursor and MAY expire it;
+  other cursors carry no expiry. No deployment configuration or secret is
+  needed to use cursors.
+
+### Pagination errors
+
+Pagination failures use the existing `{code, message, data: {}, extra}` error
+envelope. These codes are hosted Query codes, not OfferProvider codes; they are
+not part of the portable `offer-query-error-v1.0.json` envelope.
+
+| Code | HTTP | Meaning | Client action |
+| --- | --- | --- | --- |
+| `INVALID_CURSOR` | 400 | The cursor is malformed, has an unknown version, belongs to a different Query or result kind, or points outside the range the server issued. | Request the first page again without `pagination.cursor`. |
+| `PAGINATION_EXPIRED` | 410 | The server-side state behind the cursor has expired or does not exist. | Request the first page again without `pagination.cursor`. |
+| `BAD_REQUEST` | 400 | A hosted v1.0 ordinary recommendation request carried `offset` greater than 0 (nested or top-level), or any request carried `offset` together with `cursor`. | Drop `offset`; send the previous response's `next_cursor` as `pagination.cursor`. |
+
+OfferProvider requests never carry `pagination`
+(`offer-provider-request-v1.0.json` rejects it); AON owns paging across
+Provider results.
+
 ## Offer boundaries
 
 `entity` identifies the merchant, brand, provider, or publisher. Optional
 `listing_source` describes where the user-facing listing information was observed
 (for example a marketplace or official site). `action` is the executable
 destination. The three fields are not interchangeable. `listing_source` is omitted
-when it is missing required data, stale, non-UTC, inconsistent with the entity, or
+when it is missing required data, inconsistent with the entity, or
 contains provider/affiliate/internal parameters.
+
+AON responses do not carry `listing_source.observed_at`. The member is
+deprecated: a Partner may still send it and AON discards it. Consumers MUST NOT
+require it and MUST NOT show it to end users.
 
 `listing_source.logo` is an optional explicit platform/site Logo, not a copy of
 `entity.logo`, `action.payload.url`, or `material[]`. It must be an absolute
 HTTPS URI of at most 2048 characters; non-ASCII components must be
 percent-encoded. Consumers fall back to
 `listing_source.name` when it is absent. Query projection removes only an
-invalid optional Logo from trusted historical data; if `kind`, `name`, or
-`observed_at` is invalid, it omits the entire source block.
+invalid optional Logo from trusted historical data; if `kind` or `name` is
+invalid, it omits the entire source block.
 
 ## Runtime boundary
 
@@ -338,12 +436,15 @@ complete candidate itinerary, including connecting segments, price and action.
 | `travelers` | Forbidden for reference search; required for traveler quote. Unique `adult`, `child`, `infant` groups with positive integer `count`. |
 | `travelers[].ages` | Whole nonnegative years on the first leg's local departure date; required for child/infant, optional for adult; length equals count. |
 | `travelers[].infant_seat_required` | Required boolean array for infant, same index as ages and same length as count; forbidden for other types. |
+| `airLine` | Optional single two-character uppercase IATA marketing airline code (`[A-Z0-9]{2}`); every segment across all returned legs must have this exact `marketing_carrier.code`. Names, aliases, operating carriers and codeshare relationships do not satisfy a different marketing code. |
 | `cabin_class` | Optional `economy`, `premium_economy`, `business`, `first`; every actual segment must match exactly. |
 | `max_connections` | Optional nonnegative integer; each leg's `segments.length - 1` must not exceed it. |
-| `nonstop_only` | Optional boolean; true requires exactly one segment per leg and explicit `stops: []`. |
+| `nonstop_only` | Optional boolean; true requires exactly one segment per leg. Segment `stops` do not affect this constraint. |
 
 Objects are closed. Existing `intent.signals.budget` remains the budget input;
-there is no new maxPrice, locale, market, airline filter or currency selector.
+there is no new maxPrice, locale, market or currency selector. `airLine` MUST
+already be normalized to uppercase; validators reject lowercase input. Omission
+adds no airline restriction. Code syntax does not establish registry membership.
 Ordered legs express one-way, return and multi-city intent without a new
 request `trip_type`. Cross-leg local dates need not be monotonic. Implementers
 publish body-size and supplier limits and reject excess rather than truncating
@@ -369,7 +470,7 @@ travelers and legs). Typed responses MUST omit `empty_reason` and
 `alternative_offers`. `offers: []` means this request has no usable Offers to return; it does not
 assert complete source or market coverage. Reference prices have unknown traveler
 scope; they are not asserted per-person prices or party totals. Typed price
-`unit` is absent or `one_time`. Original price, tax state and executable
+`unit` is absent or `one_time`. Current price, tax state and executable
 `book` action must describe the same candidate. Public identity, attribution,
 match_reason, and response-owned display_price rules remain applicable.
 
@@ -383,7 +484,7 @@ are independently validated against their registered Offer profile, including
 on ordinary requests. Neither validation depends on `flight_search`. Existing request_id correlation
 rules apply. For every offer in a typed Flight response, legs must match request order and count; the
 first departure and last arrival match endpoints, first departure local date
-matches the requested date, and all segment cabins and connection/stop limits
+matches the requested date, and all segment marketing airlines, cabins and connection/segment-count limits
 match. Airport endpoints match by code. City endpoints require trusted airport
 directory or explicit supplier city-membership evidence; code syntax, prose,
 URL parameters and self-reported response text are insufficient.
@@ -393,7 +494,9 @@ airport code to city-code arrays, supplied from independent trusted facts.
 This is not a wire field or a new directory service. Missing city evidence
 makes a candidate unverifiable, not a match. Travelers match types/counts and
 per-type age/seat multisets, preserving requested ages without inventing adult
-ages. Unknown stop state cannot satisfy nonstop. `force_offer`, ranking,
+ages. `nonstop_only: true` checks only that every leg has exactly one segment;
+omitted, empty and nonempty `stops` have no effect on this match. Stop source
+facts retain their independent structure and validity rules. `force_offer`, ranking,
 category signals and natural language cannot relax these conditions; hooks or
 engagement request patches cannot delete or overwrite them.
 

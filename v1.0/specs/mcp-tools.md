@@ -29,6 +29,18 @@ following extension in addition to the four names above:
 
 - `aon_search_offers` uses `response_options.thinking_mode`; it defaults to
   enabled and suppresses `offers[].match_reason` when disabled.
+- `aon_search_offers` pages with the same contract as the
+  [Query API](query-api.md#pagination): `pagination.limit` (1–50) and
+  `pagination.cursor`. To fetch the next page, copy the previous result's
+  `next_cursor` into `pagination.cursor` unchanged and keep the same search
+  input; never parse or build a cursor. There is no `offset` argument: on an
+  ordinary recommendation search a `pagination.offset` or top-level `offset`
+  greater than 0 is a `BAD_REQUEST` tool error and `offset: 0` is treated as
+  the first page; an Offer Wall placement still honours a deprecated `offset`;
+  `offset` together with `cursor` is a `BAD_REQUEST` tool error. The result carries `has_more`, plus
+  `next_cursor` when `has_more` is true, only when the call carried
+  `pagination`. Errors match REST: `INVALID_CURSOR` (400) and
+  `PAGINATION_EXPIRED` (410) both mean "start again from the first page".
 - Search input is the current intent plus a small allowed structured context;
   MCP must not require or transmit the entire chat transcript as a protocol
   field.
